@@ -180,6 +180,7 @@ def test_signal_diagnostic_matches_entry_and_deduplicates(caplog):
     dates = pd.to_datetime(["2026-01-01T00:00Z", "2026-01-01T04:00Z"])
     frame = pd.DataFrame(
         {
+            "date": dates + pd.Timedelta(hours=3, minutes=45),
             "date_4h": dates,
             "close_4h": [90, 105],
             "dc_upper_20_4h": [100, 100],
