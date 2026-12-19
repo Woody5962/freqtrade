@@ -22,9 +22,15 @@ class ExchangeWS:
     def __init__(self, config: Config, ccxt_object: ccxt.Exchange) -> None:
         self.config = config
         self._ccxt_object = ccxt_object
+        # Pace Binance SUBSCRIBE frames on the dedicated WebSocket client.
+        # Leave headroom for ping/pong and unsubscribe traffic during reconnects.
+        if ccxt_object.id == "binance" and ccxt_object.rateLimit > 0:
+            ws = ccxt_object.options.setdefault("ws", {})
+            ws["cost"] = max(ws.get("cost", 1), 400 / ccxt_object.rateLimit)
         self._background_tasks: set[asyncio.Task] = set()
         self._state_lock = RLock()
         self._loop_ready = Event()
+        self._resetting = False  # Only accessed in the websocket loop.
 
         self._klines_watching: set[PairWithTimeframe] = set()
         self._klines_scheduled: set[PairWithTimeframe] = set()
@@ -64,9 +70,6 @@ class ExchangeWS:
         logger.debug("Cleanup called - stopping")
         with self._state_lock:
             self._klines_watching.clear()
-            tasks = list(self._background_tasks)
-        for task in tasks:
-            task.cancel()
         if self._wait_for_loop(timeout=0.2) and not self._loop.is_closed():
             self.reset_connections(cleanup=True)
             self._loop.call_soon_threadsafe(self._loop.stop)
@@ -82,21 +85,39 @@ class ExchangeWS:
         if self._wait_for_loop() and not self._loop.is_closed():
             logger.info(f"{'Cleaning up' if cleanup else 'Resetting'} exchange WS connections.")
             try:
-                fut = asyncio.run_coroutine_threadsafe(self._cleanup_async(), loop=self._loop)
+                fut = asyncio.run_coroutine_threadsafe(
+                    self._cleanup_async(cleanup), loop=self._loop
+                )
                 fut.result(timeout=10)
             except TimeoutError:
                 logger.warning("Timed out while resetting websocket connections.")
             except Exception:
                 logger.exception("Exception while resetting websocket connections")
 
-    async def _cleanup_async(self) -> None:
+    async def _cleanup_async(self, cleanup: bool = False) -> None:
+        # Keep requested subscriptions across a daily reset, even when ccxt
+        # cancels its futures. Drain old callbacks before opening a new socket.
+        self._resetting = True
         try:
+            tasks = list(self._background_tasks)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             await self._ccxt_object.close()
-            # Clear the cache.
-            # Not doing this will cause problems on startup with dynamic pairlists
-            self._ccxt_object.ohlcvs.clear()
         except Exception:
             logger.exception("Exception in _cleanup_async")
+        finally:
+            self._resetting = False
+            with self._state_lock:
+                self._ccxt_object.ohlcvs.clear()
+                self._klines_last_refresh.clear()
+
+        if not cleanup:
+            self.cleanup_expired()
+            await self._schedule_while_true()
+            logger.info(
+                "Scheduled %d OHLCV subscriptions after WS reset.", len(self._klines_scheduled)
+            )
 
     def _pop_history(self, paircomb: PairWithTimeframe) -> None:
         """
@@ -152,6 +173,8 @@ class ExchangeWS:
             logger.info(f"Removal done: new watch list ({len(self._klines_watching)})")
 
     async def _schedule_while_true(self) -> None:
+        if self._resetting:
+            return
         # For the ones we should be watching
         with self._state_lock:
             pairs_to_check = list(self._klines_watching)
@@ -197,7 +220,6 @@ class ExchangeWS:
 
         except ccxt.NotSupported as e:
             logger.debug("un_watch_ohlcv_for_symbols not supported: %s", e)
-            pass
         except ccxt.NetworkError as e:
             # Network errors are common on shutdown so we can ignore them.
             # It's a network error - which most likely means that the connection is already closed.
@@ -222,7 +244,7 @@ class ExchangeWS:
             logger.exception(f"Unhandled exception in watch task callback for {pair}, {timeframe}")
         finally:
             logger.info(f"{pair}, {timeframe}, {candle_type} - Task finished - {result}")
-            if hasattr(self, "_loop") and not self._loop.is_closed():
+            if not self._resetting and hasattr(self, "_loop") and not self._loop.is_closed():
                 asyncio.run_coroutine_threadsafe(
                     self._unwatch_ohlcv(pair, timeframe, candle_type), loop=self._loop
                 )
@@ -234,13 +256,33 @@ class ExchangeWS:
     async def _continuously_async_watch_ohlcv(
         self, pair: str, timeframe: str, candle_type: CandleType
     ) -> None:
+        failures = 0
         try:
             while True:
                 with self._state_lock:
                     if (pair, timeframe, candle_type) not in self._klines_watching:
                         break
                 start = dt_ts()
-                data = await self._ccxt_object.watch_ohlcv(pair, timeframe)
+                try:
+                    data = await self._ccxt_object.watch_ohlcv(pair, timeframe)
+                except ccxt.NetworkError as exc:
+                    # A dropped connection must not leave a 4h stream idle until
+                    # its next close. Keep REST available while backing off.
+                    if failures >= 3 or isinstance(exc, ccxt.DDoSProtection):
+                        raise
+                    self._pop_history((pair, timeframe, candle_type))
+                    delay = 5 * 2**failures
+                    failures += 1
+                    logger.warning(
+                        "WS disconnected for %s %s (%s), retry in %ds",
+                        pair,
+                        timeframe,
+                        type(exc).__name__,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                failures = 0
                 with self._state_lock:
                     self._klines_last_refresh[(pair, timeframe, candle_type)] = dt_ts()
                 logger.debug(
@@ -252,8 +294,9 @@ class ExchangeWS:
         except ccxt.BaseError:
             logger.exception(f"Exception in continuously_async_watch_ohlcv for {pair}, {timeframe}")
         finally:
-            with self._state_lock:
-                self._klines_watching.discard((pair, timeframe, candle_type))
+            if not self._resetting:
+                with self._state_lock:
+                    self._klines_watching.discard((pair, timeframe, candle_type))
 
     def schedule_ohlcv(self, pair: str, timeframe: str, candle_type: CandleType) -> None:
         """

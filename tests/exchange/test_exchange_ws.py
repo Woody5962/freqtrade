@@ -449,3 +449,91 @@ def test_exchangews_continuous_stopped_task_exception(mocker, caplog):
     assert log_has_re("Unhandled exception in watch task callback for ETH/USDT, 1m", caplog)
 
     exchange_ws.cleanup()
+
+
+def test_daily_reset_resubscribes_once_without_new_request():
+    # Use the real WS thread. A cancelled watcher must not unwatch its replacement.
+    client = MagicMock()
+    client.has = {"unWatchOHLCV": True}
+    client.close = AsyncMock()
+    client.un_watch_ohlcv = AsyncMock()
+    client.ohlcvs = {}
+    calls = []
+    ready = threading.Event()
+    pairs = {("BTC/USDT", tf, CandleType.SPOT) for tf in ("1m", "15m", "4h")}
+
+    async def watch(pair, timeframe):
+        calls.append((pair, timeframe, CandleType.SPOT))
+        if len(calls) % len(pairs) == 0:
+            ready.set()
+        await asyncio.Future()
+
+    client.watch_ohlcv = watch
+    ws = ExchangeWS({}, client)
+    try:
+        for key in pairs:
+            ws.schedule_ohlcv(*key)
+        assert ready.wait(2)
+        for generation in (2, 3):
+            ready.clear()
+            client.ohlcvs["BTC/USDT"] = {"4h": [[123]]}
+            ws._klines_last_refresh[("BTC/USDT", "4h", CandleType.SPOT)] = 123
+            ws.reset_connections()
+            assert ready.wait(2)
+            assert ws._klines_scheduled == ws._klines_watching == pairs
+            assert len(ws._background_tasks) == len(pairs)
+            assert len(calls) == generation * len(pairs)
+            assert set(calls[-len(pairs) :]) == pairs
+            assert not ws._klines_last_refresh
+            assert not client.ohlcvs
+            client.un_watch_ohlcv.assert_not_called()
+        # An expired subscription should never be restored.
+        with ws._state_lock:
+            ws._klines_last_request[("BTC/USDT", "1m", CandleType.SPOT)] = 1
+        ws.reset_connections()
+        assert {p[1] for p in ws._klines_scheduled} == {"15m", "4h"}
+    finally:
+        ws.cleanup()
+    assert not ws._thread.is_alive()
+    assert not ws._background_tasks
+    assert len(calls) == 11
+
+
+@pytest.mark.parametrize(
+    ("exchange_id", "cost", "expected"), [("binance", 5, 8), ("binance", 12, 12), ("other", 5, 5)]
+)
+def test_ws_subscription_headroom(exchange_id, cost, expected):
+    client = MagicMock(id=exchange_id, rateLimit=50, options={"ws": {"cost": cost}})
+    client.close = AsyncMock()
+    ws = ExchangeWS({}, client)
+    try:
+        assert client.options["ws"]["cost"] == expected
+        assert client.rateLimit == 50
+    finally:
+        ws.cleanup()
+
+
+@pytest.mark.parametrize("recover", [True, False])
+async def test_ws_retry_is_bounded_and_clears_stale_cache(mocker, recover):
+    import ccxt
+
+    key = ("ETH/USDT", "4h", CandleType.SPOT)
+    client = MagicMock()
+    client.ohlcvs = {key[0]: {key[1]: [[1]]}}
+    client.close = AsyncMock()
+    responses = [ccxt.NetworkError("closed")] * 4
+    if recover:
+        responses = [responses[0], [[2]], ccxt.ExchangeClosedByUser("shutdown")]
+    client.watch_ohlcv = AsyncMock(side_effect=responses)
+    ws = ExchangeWS({}, client)
+    ws._klines_watching.add(key)
+    ws._klines_last_refresh[key] = 1
+    try:
+        delay = mocker.patch("freqtrade.exchange.exchange_ws.asyncio.sleep", new_callable=AsyncMock)
+        await ws._continuously_async_watch_ohlcv(*key)
+        assert [call.args[0] for call in delay.await_args_list] == ([5] if recover else [5, 10, 20])
+        assert ws.ohlcvs(*key[:2]) == []
+        assert (key in ws._klines_last_refresh) == recover
+        assert key not in ws._klines_watching
+    finally:
+        ws.cleanup()

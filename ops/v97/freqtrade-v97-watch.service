@@ -1,0 +1,18 @@
+[Unit]
+Description=Check Freqtrade V9_7 heartbeat and closed-candle decisions
+After=docker.service
+
+[Service]
+Type=oneshot
+User=ubuntu
+StateDirectory=freqtrade-v97-watch
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 -I /opt/freqtrade-v97/watchdog.py /home/ubuntu/quant/ft_userdata/user_data /var/lib/freqtrade-v97-watch/status.json
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+InaccessiblePaths=-/run/docker.sock
+TimeoutStartSec=14
